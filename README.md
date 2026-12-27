@@ -17,17 +17,19 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 | `wifi.env.example` | template for the local `wifi.env` (`WIFI_PSK=...`) |
 | `wifi.env` | local-only, git-ignored secret (`WIFI_PSK=...`) for the declarative `KIWIFI3` Wi-Fi profile; `build.sh` stages it with `git add -f` only during a build and unstages it afterwards (the PSK is embedded in the image's Nix store) |
 | `meshtastic.nix` | T-Echo Plus USB-to-TCP bridge (`meshtastic-serial2tcp`) + `meshtastic` CLI (imported by `configuration.nix`) |
+| `meshtastic.sh` | local Mac wrapper: runs the `meshtastic` CLI from a uv-managed venv |
+| `pyproject.toml`, `uv.lock` | uv project defining the `meshtastic[cli]` packages (`.venv/` is git-ignored) |
 | `build.sh` | builds the image in an aarch64 Linux podman container |
 | `flash.sh` | streams the image to a macOS disk device |
 | `inspect.sh` | attaches the image read-only and opens `debugfs` on its ext4 partition |
-| `Makefile` | `make` (help), `make prerequisites`, `make build`, `make update`, `make inspect`, `make flash DEVICE=...`, `make clean` |
+| `Makefile` | `make` (help), `make prerequisites`, `make build`, `make update`, `make update-cli`, `make update-image`, `make inspect`, `make flash DEVICE=...`, `make clean` |
 | `images/` | build output (git-ignored) |
 
 ## Requirements (macOS, Apple Silicon)
 
 - local `wifi.env` containing `WIFI_PSK=<wifi password>` (not in git; create from
   the template: `cp wifi.env.example wifi.env && chmod 600 wifi.env`, then edit)
-- Homebrew packages `podman`, `zstd`, `e2fsprogs`: run `make prerequisites`
+- Homebrew packages `podman`, `zstd`, `e2fsprogs`, `uv`: run `make prerequisites`
   (alias `make prepare`) to install missing ones; `build.sh` starts the podman
   machine if needed (~10 GB free in the VM's disk for the Nix store)
 - `git` (Nix flakes only see files tracked by git; `build.sh` stages the
@@ -39,9 +41,11 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 
 ```sh
 make help            # show targets (also the default when running bare `make`)
-make prerequisites   # install missing Homebrew packages (podman, zstd, e2fsprogs)
+make prerequisites   # install missing Homebrew packages (podman, zstd, e2fsprogs, uv)
 make build           # build images/nixos-meshtastic-pi3.img.zst (alias: make image)
-make update          # nix flake update (nixpkgs + nixos-hardware), then rebuild
+make update-image    # nix flake update (nixpkgs + nixos-hardware), then rebuild
+make update-cli      # upgrade meshtastic CLI packages (uv lock --upgrade + sync)
+make update          # both: update-image + update-cli
 make clean           # remove images/
 ```
 
@@ -283,11 +287,19 @@ What the module sets up:
   mDNS disabled, restarts on failure and waits for the USB device.
 - Firewall opens TCP 4403; `meshtastic` CLI installed for local checks.
 
-LAN clients can then use the node:
+LAN clients can then use the node. On the Mac, `meshtastic.sh` boots a uv-managed
+venv automatically (installing/loading `meshtastic[cli]` from the tracked
+`pyproject.toml`/`uv.lock` on first run):
 
 ```sh
-meshtastic --host <pi-ip> --info
+./meshtastic.sh --host meshtastic-pi.fritz.box --info
+./meshtastic.sh --host 192.168.0.13 --info     # if mDNS/DHCP name is unavailable
 ```
+
+`uv` is installed by `make prerequisites`. The venv lives in the git-ignored
+`.venv/`; update the CLI packages and `uv.lock` with `make update-cli` (or
+`make update`, which also updates the flake inputs and rebuilds the image).
+Direct usage on the Pi is unchanged: `meshtastic --host <pi-ip> --info`.
 
 Notes:
 

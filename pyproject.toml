@@ -1,0 +1,8 @@
+[project]
+name = "meshtastic-rpi3-cli"
+version = "0.1.0"
+description = "Local Meshtastic CLI environment for the Raspberry Pi T-Echo bridge"
+requires-python = ">=3.11"
+dependencies = [
+    "meshtastic[cli]>=2.7.11,<3",
+]

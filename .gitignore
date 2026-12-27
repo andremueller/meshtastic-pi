@@ -1,4 +1,5 @@
 images/
 result
 result-*
+.venv/
 wifi.env

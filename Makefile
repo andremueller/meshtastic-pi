@@ -1,15 +1,21 @@
 IMAGE := images/nixos-meshtastic-pi3.img.zst
-BREW_PACKAGES := podman zstd e2fsprogs
+BREW_PACKAGES := podman zstd e2fsprogs uv
 
-.PHONY: build image update prerequisites prepare inspect flash clean help
+.PHONY: build image update update-image update-cli prerequisites prepare inspect flash clean help
 
 build image: ## Build the SD card image (images/nixos-meshtastic-pi3.img.zst)
 	./build.sh
 
-update: ## Update flake inputs (nixpkgs, nixos-hardware) and rebuild the image
+update: update-image update-cli ## Update image inputs/rebuild and upgrade meshtastic CLI venv
+
+update-image: ## Update flake inputs (nixpkgs, nixos-hardware) and rebuild the image
 	./build.sh --update
 
-prerequisites: ## Install required Homebrew packages (podman, zstd, e2fsprogs)
+update-cli: ## Upgrade meshtastic CLI packages and refresh uv.lock/.venv
+	uv lock --upgrade
+	uv sync --locked
+
+prerequisites: ## Install required Homebrew packages (podman, zstd, e2fsprogs, uv)
 	@command -v brew >/dev/null || { echo "Homebrew not found: https://brew.sh" >&2; exit 1; }
 	@missing=""; for p in $(BREW_PACKAGES); do brew list --formula "$$p" >/dev/null 2>&1 || missing="$$missing $$p"; done; \
 	if [ -z "$$missing" ]; then \
