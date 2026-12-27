@@ -11,7 +11,7 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 ## Layout
 
 | Path | Purpose |
-|---|---|
+| --- | --- |
 | `flake.nix`, `flake.lock` | NixOS 26.11 + nixos-hardware Raspberry Pi 3 profile |
 | `configuration.nix` | base system (DHCP, HDMI terminal, read-only SD, timezone, Wi-Fi profile) |
 | `wifi.env.example` | template for the local `wifi.env` (`WIFI_PSK=...`) |
@@ -220,7 +220,7 @@ from German price comparisons (December 2026); check the USB ID/chipset before
 buying, as vendors sometimes revise hardware.
 
 | Adapter | Chipset / USB ID | Driver in this image | Bands / class | Antenna | Price approx. | Notes |
-|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- |
 | **TP-Link Archer T3U Plus** (your link) | Realtek RTL8822BU, `2357:0138` | `rtw88_8822bu` (+ `rtw88_core`, `rtw88_usb`) | 2.4 + 5 GHz, AC1300 | 2 external | 16–19 € | Works with the in-kernel `rtw88` driver since kernel 6.12; USB 3.0 stick, runs at USB 2.0 speed on the Pi |
 | **TP-Link Archer T2U Plus** | Realtek RTL8821AU, `2357:0120` | `rtw88_8821au` | 2.4 + 5 GHz, AC600 | 1 × 5 dBi external | 14–17 € | Cheaper dual-band alternative; USB 2.0, fits the Pi's USB 2.0 ports |
 | **EDUP EP-MS8551** or generic MT7601U stick | MediaTek MT7601U, typically `148f:7601` | `mt7601u` | 2.4 GHz only, N150 | 6 dBi external | 9–12 € | Cheapest sensible option; managed mode only (no AP mode), 2.4 GHz has better wall/metal penetration |
@@ -479,6 +479,15 @@ When `beszel.env` exists, `monitoring.nix` enables the NixOS
 only) and `SKIP_GPU = true`. No inbound firewall port is opened; metrics history
 is stored on the VPS hub, and the agent's small runtime data directory lives on
 the Pi's tmpfs like all other runtime state.
+
+`/etc/machine-id` is pinned in `configuration.nix` because `/etc` is in RAM.
+Without this, systemd generates a new machine-id every boot, the Beszel agent
+fingerprint changes, and the hub rejects reconnects with `fingerprint mismatch`.
+With the machine-id pinned, the fingerprint is stable across reboots even though
+the agent data directory is ephemeral. If the hub still rejects the agent after
+a machine-id or hardware change, open Beszel → **Settings → Tokens &
+Fingerprints**, use the row menu for the Pi, and choose **Delete fingerprint**
+(no token rotation needed); the agent re-registers on its next reconnect.
 
 Enable either client by creating its env file and running `make deploy`; verify
 with `systemctl status kuma-push.timer` / `systemctl status beszel-agent` and

@@ -47,6 +47,15 @@ in
 
   networking.hostName = "meshtastic-pi";
 
+  # `/etc` lives in RAM, so systemd would generate a new random machine-id on
+  # every boot. Pin it so identity-dependent state stays stable across reboots
+  # (notably the Beszel agent fingerprint; changing it makes the hub reject
+  # reconnects with "fingerprint mismatch" until the fingerprint is deleted).
+  environment.etc."machine-id" = {
+    text = "bb57feb12d1a42a7b6442e0d94809aa7\n";
+    mode = "0444";
+  };
+
   # DHCP on Ethernet and Wi-Fi via NetworkManager. Declarative Wi-Fi profiles
   # are written to /run/NetworkManager/system-connections at boot (works with
   # the read-only SD card); the PSK comes from wifi.env via $WIFI_PSK.
