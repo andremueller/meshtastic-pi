@@ -37,6 +37,41 @@ let
   techoVendor = "239a";
   techoProduct = "4405";
   techoDevice = "/dev/meshtastic-techo";
+
+  # The Meshtastic CLI needs exclusive access to the T-Echo serial port,
+  # which the bridge owns once started. Disable BLE first; wait for USB
+  # enumeration (including a possible re-enumeration after an earlier config
+  # write) and retry transient CLI/serial failures.
+  disableBluetooth = pkgs.writeShellScript "meshtastic-disable-bluetooth" ''
+    set -eu
+    device="${techoDevice}"
+
+    waited=0
+    until [ -e "$device" ]; do
+      if [ "$waited" -ge 30 ]; then
+        echo "error: $device did not appear within 30s" >&2
+        exit 1
+      fi
+      waited=$((waited + 1))
+      ${pkgs.coreutils}/bin/sleep 1
+    done
+
+    attempt=1
+    while true; do
+      if ${pkgs.coreutils}/bin/timeout 45 ${lib.getExe' pkgs.meshtastic "meshtastic"} \
+        --port "$device" --set bluetooth.enabled false --wait-to-disconnect 5; then
+        echo "Bluetooth disabled on $device"
+        exit 0
+      fi
+      if [ "$attempt" -ge 3 ]; then
+        echo "error: failed to disable Bluetooth after $attempt attempts" >&2
+        exit 1
+      fi
+      echo "failed to disable Bluetooth (attempt $attempt), retrying in 5s" >&2
+      attempt=$((attempt + 1))
+      ${pkgs.coreutils}/bin/sleep 5
+    done
+  '';
 in
 {
   # Stable device node for the T-Echo Plus; dialout group access; keep
@@ -57,10 +92,35 @@ in
     description = "Meshtastic serial-to-TCP bridge";
   };
 
+  # Runs before the bridge so BLE is off when the serial bridge takes the port.
+  # It may be retried on a reboot if the node was not ready in time; the
+  # setting is stored on the T-Echo itself.
+  systemd.services.meshtastic-disable-bluetooth = {
+    description = "Disable Bluetooth on the LilyGo T-Echo Plus";
+    before = [ "meshtastic-serial2tcp.service" ];
+
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = disableBluetooth;
+      TimeoutStartSec = 180;
+      User = "meshtastic";
+      Group = "meshtastic";
+      SupplementaryGroups = [ "dialout" ];
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      StandardOutput = "journal";
+      StandardError = "journal";
+    };
+  };
+
   systemd.services.meshtastic-serial2tcp = {
     description = "Meshtastic serial-to-TCP bridge (LilyGo T-Echo Plus)";
     wantedBy = [ "multi-user.target" ];
-    after = [ "network.target" ];
+    wants = [ "meshtastic-disable-bluetooth.service" ];
+    after = [ "network.target" "meshtastic-disable-bluetooth.service" ];
 
     serviceConfig = {
       ExecStart = "${lib.getExe meshtasticSerial2Tcp} --device ${techoDevice} --baud 115200 --tcp-port 4403 --mdns=false";

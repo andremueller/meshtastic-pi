@@ -282,9 +282,14 @@ What the module sets up:
   `ID_MM_DEVICE_IGNORE=1`.
 - `networking.modemmanager.enable = false` (NetworkManager enables ModemManager
   by default, and it probes `ttyACM*` ports).
+- `meshtastic-disable-bluetooth` oneshot service runs before the bridge, waits
+  for `/dev/meshtastic-techo`, and sets `bluetooth.enabled=false` through the
+  `meshtastic` CLI (up to 3 attempts). BLE is therefore off; configure the node
+  over USB or TCP instead.
 - `meshtastic-serial2tcp` systemd service owned by the `meshtastic` user:
   reads `/dev/meshtastic-techo` at 115200 baud, listens on `0.0.0.0:4403`,
-  mDNS disabled, restarts on failure and waits for the USB device.
+  mDNS disabled, restarts on failure and waits for the USB device. It is
+  ordered after `meshtastic-disable-bluetooth` and wants it.
 - Firewall opens TCP 4403; `meshtastic` CLI installed for local checks.
 
 LAN clients can then use the node. On the Mac, `meshtastic.sh` boots a uv-managed
@@ -307,7 +312,8 @@ Notes:
   SD card loses nothing; the bridge keeps no state.
 - Plug the T-Echo into the Pi with a data-capable USB cable. Check the link on
   the Pi with `ls -l /dev/meshtastic-techo` and
-  `journalctl -u meshtastic-serial2tcp`.
+  `journalctl -u meshtastic-serial2tcp`; check the pre-start Bluetooth disable
+  with `journalctl -u meshtastic-disable-bluetooth`.
 - If the T-Echo's USB ID differs, adjust `techoVendor`/`techoProduct` in
   `meshtastic.nix` (verify with `lsusb`).
 - `meshtastic --port /dev/meshtastic-techo --info` works directly on the Pi
