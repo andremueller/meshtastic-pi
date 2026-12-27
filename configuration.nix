@@ -30,6 +30,7 @@ in
 {
   imports = [
     ./meshtastic.nix
+    ./monitoring.nix
   ];
 
   system.stateVersion = "26.11";

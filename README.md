@@ -19,6 +19,11 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 | `ssh.env.example` | template for the local `ssh.env` (`SSH_AUTHORIZED_KEY=...`) |
 | `ssh.env` | local-only, git-ignored root SSH public key(s); `build.sh` stages it during a build and unstages it afterwards (installed as root's `authorized_keys` in the image) |
 | `meshtastic.nix` | T-Echo Plus USB-to-TCP bridge (`meshtastic-serial2tcp`) with mDNS discovery + `meshtastic` CLI (imported by `configuration.nix`) |
+| `monitoring.nix` | optional Uptime Kuma Push heartbeat timer + optional Beszel agent (enabled by local `kuma.env` / `beszel.env`) |
+| `kuma.env.example` | template for optional local `kuma.env` (`KUMA_PUSH_URL=...`) |
+| `kuma.env` | local-only, git-ignored Uptime Kuma Push URL; when present, enables `kuma-push.service` + 30 s timer |
+| `beszel.env.example` | template for optional local `beszel.env` (`HUB_URL=...`, `KEY=...`, `TOKEN=...`) |
+| `beszel.env` | local-only, git-ignored Beszel agent credentials; when present, enables `beszel-agent.service` |
 | `meshtastic.sh` | local Mac wrapper: runs the `meshtastic` CLI from a uv-managed venv |
 | `pyproject.toml`, `uv.lock` | uv project defining the `meshtastic[cli]` packages (`.venv/` is git-ignored) |
 | `nix-setup.sh` | shared macOS setup for `build.sh`/`deploy.sh` (env staging, podman container) |
@@ -42,12 +47,16 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
   (alias `make prepare`) to install missing ones; `build.sh` starts the podman
   machine if needed (~10 GB free in the VM's disk for the Nix store)
 - `git` (Nix flakes only see files tracked by git; `build.sh`/`deploy.sh` stage
-  the config files automatically and stage/unstage the ignored `wifi.env` and
-  `ssh.env` only during the run)
+  the config files automatically and stage/unstage the ignored `wifi.env`,
+  `ssh.env`, and optional `kuma.env`/`beszel.env` only during the run)
 - microSD card of at least 8 GB (image is 3.92 GiB raw, 1.6 GiB compressed)
 - for `make deploy`: a running Pi with this image, SSH access (root key from
   `ssh.env` or the `nixos` password), and macOS's built-in `ssh` (optional
   `~/.ssh/config` alias via `DEPLOY_HOST=mesh`)
+- optional monitoring: create local `kuma.env` and/or `beszel.env` from their
+  examples to enable the Uptime Kuma Push client and/or Beszel agent; leave
+  either file absent to keep that service disabled (`build.sh`/`deploy.sh`
+  stage the optional files only when they exist)
 
 ## Build / update
 
@@ -326,9 +335,10 @@ Because the SD card is read-only at runtime:
   persistent closure and boot files over SSH;
 - timezone (`time.timeZone`), NTP servers (`services.timesyncd.servers`), Wi-Fi
   (`networking.networkmanager.ensureProfiles` with PSK from `wifi.env`), root
-  password (`users.users.root.hashedPassword`) and packages are set
-  declaratively in `configuration.nix`; edit, then run `make deploy` (or
-  `make build` and reflash);
+  password (`users.users.root.hashedPassword`), optional monitoring
+  (`kuma.env` / `beszel.env`) and packages are set declaratively in
+  `configuration.nix`; edit, then run `make deploy` (or `make build` and
+  reflash);
 - the root password reverts to the configured `users.users.root.initialPassword`
   every boot.
 
@@ -419,3 +429,58 @@ Notes:
   `meshtastic.nix` (verify with `lsusb`).
 - `meshtastic --port /dev/meshtastic-techo --info` works directly on the Pi
   only while the bridge is stopped (the serial port has one owner).
+
+## Optional VPS monitoring (Uptime Kuma + Beszel)
+
+The VPS's `cloud-kuma` and `cloud-beszel` services are reachable at
+`https://kuma.kiwisound.de` and `https://beszel.kiwisound.de`. Both Pi clients
+connect **outbound** from the LAN, so no FRITZ!Box port forwarding or inbound
+firewall port is needed. They are independently optional: neither service is
+enabled unless its local env file exists.
+
+### Uptime Kuma Push heartbeat (`kuma.env`)
+
+```sh
+cp kuma.env.example kuma.env && chmod 600 kuma.env
+# edit KUMA_PUSH_URL
+```
+
+In Uptime Kuma:
+
+1. **Add New Monitor** → Monitor Type **Push**, name `meshtastic-pi`, Heartbeat
+   Interval `60` seconds.
+2. Copy the monitor's full **Push URL** (`https://kuma.kiwisound.de/api/push/<token>?...`)
+   into `KUMA_PUSH_URL` in `kuma.env`.
+
+When `kuma.env` exists, `monitoring.nix` enables `kuma-push.service` and
+`kuma-push.timer`: 30 s after boot and then every 30 s, a restricted oneshot
+service sends one HTTP GET to the Push URL using `curl`. The 30 s cadence
+leaves margin for a 60 s Uptime Kuma Heartbeat Interval. If the Pi or its
+network stops sending heartbeats, Uptime Kuma marks the push monitor down.
+
+### Beszel agent (`beszel.env`)
+
+```sh
+cp beszel.env.example beszel.env && chmod 600 beszel.env
+# edit HUB_URL, KEY and TOKEN
+```
+
+In Beszel:
+
+1. **Add System** for the Pi; copy the **public key** into `KEY` and the
+   system/universal **token** into `TOKEN` (keep `HUB_URL=https://beszel.kiwisound.de`).
+2. Keep the host/IP set to the Pi's LAN name/address; the agent still connects
+   via WebSocket, so the hub does not need to dial into the Pi.
+3. The `KEY` is the public key shown by the hub, not an SSH private key.
+
+When `beszel.env` exists, `monitoring.nix` enables the NixOS
+`services.beszel.agent` service (`beszel-agent` from nixpkgs) with
+`EnvironmentFile = ./beszel.env`, `DISABLE_SSH = "true"` (outbound WebSocket
+only) and `SKIP_GPU = true`. No inbound firewall port is opened; metrics history
+is stored on the VPS hub, and the agent's small runtime data directory lives on
+the Pi's tmpfs like all other runtime state.
+
+Enable either client by creating its env file and running `make deploy`; verify
+with `systemctl status kuma-push.timer` / `systemctl status beszel-agent` and
+`journalctl -u kuma-push -u beszel-agent`. Remove the env file and redeploy to
+disable it again.
