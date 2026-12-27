@@ -1,12 +1,16 @@
 IMAGE := images/nixos-meshtastic-pi3.img.zst
 BREW_PACKAGES := podman zstd e2fsprogs uv
+DEPLOY_HOST ?= root@192.168.0.13
 
-.PHONY: build image update update-image update-cli prerequisites prepare inspect flash clean help
+.PHONY: build image deploy update update-image update-cli prerequisites prepare inspect flash clean help
 
 build image: ## Build the SD card image (images/nixos-meshtastic-pi3.img.zst)
 	./build.sh
 
 update: update-image update-cli ## Update image inputs/rebuild and upgrade meshtastic CLI venv
+deploy: ## Deploy the current configuration to a running Pi over SSH and reboot
+	HOST=$(DEPLOY_HOST) ./deploy.sh
+
 
 update-image: ## Update flake inputs (nixpkgs, nixos-hardware) and rebuild the image
 	./build.sh --update

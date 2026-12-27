@@ -21,10 +21,13 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 | `meshtastic.nix` | T-Echo Plus USB-to-TCP bridge (`meshtastic-serial2tcp`) with mDNS discovery + `meshtastic` CLI (imported by `configuration.nix`) |
 | `meshtastic.sh` | local Mac wrapper: runs the `meshtastic` CLI from a uv-managed venv |
 | `pyproject.toml`, `uv.lock` | uv project defining the `meshtastic[cli]` packages (`.venv/` is git-ignored) |
+| `nix-setup.sh` | shared macOS setup for `build.sh`/`deploy.sh` (env staging, podman container) |
 | `build.sh` | builds the image in an aarch64 Linux podman container |
+| `deploy.sh` | deploys the current configuration to a running Pi over SSH and reboots |
+| `deploy-remote.sh` | remote phase helper copied to the Pi by `deploy.sh` |
 | `flash.sh` | streams the image to a macOS disk device |
 | `inspect.sh` | attaches the image read-only and opens `debugfs` on its ext4 partition |
-| `Makefile` | `make` (help), `make prerequisites`, `make build`, `make update`, `make update-cli`, `make update-image`, `make inspect`, `make flash DEVICE=...`, `make clean` |
+| `Makefile` | `make` (help), `make prerequisites`, `make build`, `make deploy`, `make update`, `make update-cli`, `make update-image`, `make inspect`, `make flash DEVICE=...`, `make clean` |
 | `images/` | build output (git-ignored) |
 
 ## Requirements (macOS, Apple Silicon)
@@ -38,10 +41,13 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 - Homebrew packages `podman`, `zstd`, `e2fsprogs`, `uv`: run `make prerequisites`
   (alias `make prepare`) to install missing ones; `build.sh` starts the podman
   machine if needed (~10 GB free in the VM's disk for the Nix store)
-- `git` (Nix flakes only see files tracked by git; `build.sh` stages the
-  config files automatically and stages/unstages the ignored `wifi.env` and
-  `ssh.env` only during the build)
+- `git` (Nix flakes only see files tracked by git; `build.sh`/`deploy.sh` stage
+  the config files automatically and stage/unstage the ignored `wifi.env` and
+  `ssh.env` only during the run)
 - microSD card of at least 8 GB (image is 3.92 GiB raw, 1.6 GiB compressed)
+- for `make deploy`: a running Pi with this image, SSH access (root key from
+  `ssh.env` or the `nixos` password), and macOS's built-in `ssh` (optional
+  `~/.ssh/config` alias via `DEPLOY_HOST=mesh`)
 
 ## Build / update
 
@@ -49,20 +55,67 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 make help            # show targets (also the default when running bare `make`)
 make prerequisites   # install missing Homebrew packages (podman, zstd, e2fsprogs, uv)
 make build           # build images/nixos-meshtastic-pi3.img.zst (alias: make image)
+make deploy          # build the system closure and deploy it to the running Pi over SSH
 make update-image    # nix flake update (nixpkgs + nixos-hardware), then rebuild
 make update-cli      # upgrade meshtastic CLI packages (uv lock --upgrade + sync)
 make update          # both: update-image + update-cli
 make clean           # remove images/
 ```
 
-`images/nixos-meshtastic-pi3.img.zst` is written on every build. The image is
-self-contained and immutable; "updating" means rebuilding and reflashing.
+`images/nixos-meshtastic-pi3.img.zst` is written on every build for a fresh SD
+card. For an already running Pi, `make deploy` updates the system over SSH
+without pulling the card out; see below.
 
 Use the cached mainline NixOS kernel (`pkgs.linuxPackages`), not the
 nixos-hardware downstream RPi kernel (which is not binary-cached and compiles
 for ~20 minutes). Pi 3B+ Ethernet, Wi-Fi, HDMI/VC4 and USB work on mainline.
 The nixos-hardware profile still supplies the firmware partition, declarative
 `config.txt`, VC4 overlay and kernel params.
+
+## Deploy to a running Pi (no SD pull)
+
+Once the Pi is running an image built from this repo, update it over SSH:
+
+```sh
+make deploy                         # default root@192.168.0.13
+make deploy DEPLOY_HOST=mesh        # use a ~/.ssh/config Host alias
+```
+
+`make deploy` builds the current system closure in the Podman container (not
+the full image), then:
+
+1. Connects to the Pi with your normal `ssh` client. Root's authorized key
+   comes from `ssh.env`; the `nixos` password also works until changed. The
+   host key is regenerated in RAM on every boot, so host key checking is
+   disabled for this local link.
+2. On the first deploy, grows the 3.8 GiB root partition/filesystem to fill
+   the SD card (the image is built minimal so the card can be 8 GB or larger).
+   The SD card is mounted read-write only during each deploy phase, then
+   returned to read-only.
+3. Copies only the new `/nix/store` paths and kernel/initrd files missing on
+   the Pi, then atomically updates `/boot/extlinux/extlinux.conf`. The previous
+   boot entry is kept as `nixos-previous` in the menu for manual recovery.
+4. Reboots, waits for SSH, and verifies the new system's `init` path, `sshd`,
+   `meshtastic-serial2tcp` on TCP 4403, and mDNS UDP 5353.
+
+The runtime root remains a RAM tmpfs: `/etc`, `/var`, `/home` and `/root` still
+reset on every boot. Only the system closure and boot files persist on the SD
+card. `nixos-rebuild` is still unavailable on the Pi; edits go through
+`make deploy` (or `make build` + reflash for a clean card).
+
+Notes and limits:
+
+- Old store paths are not garbage-collected by `make deploy`; they accumulate
+  on the card (expanded to the card size). A full `make flash` occasionally
+  cleans the card; if free space is insufficient, `deploy.sh` aborts before
+  writing.
+- If a new configuration fails to boot, select `nixos-previous` in the
+  extlinux/HDMI boot menu (TIMEOUT is about 5 seconds). There is no automatic
+  watchdog rollback; a kernel that cannot reach the menu/SSH needs physical
+  access/reflash.
+- `make deploy` uses `flake.lock` as-is. To update nixpkgs/nixos-hardware,
+  run `make update-image` first (it updates `flake.lock` and rebuilds the
+  image), then `make deploy`; `make update-cli` only updates the Mac CLI venv.
 
 ## Flash the SD card
 
@@ -263,17 +316,18 @@ Once key login has been verified, switch to key-only SSH by setting
 `services.openssh.settings` and rebuilding. Otherwise change the root password
 declaratively (see below) for anything beyond a trusted LAN.
 
-Because the SD card is read-only:
+Because the SD card is read-only at runtime:
 
 - changes to `/etc`, `/var`, `/home`, `/root` live in RAM and are lost on
   reboot (e.g. Wi-Fi profiles created with `nmtui`, a password changed with
   `passwd`);
 - `nixos-rebuild` is not available on the Pi (`nix.enable = false`,
-  `system.switch.enable = false`);
+  `system.switch.enable = false`); use `make deploy` from the Mac to update the
+  persistent closure and boot files over SSH;
 - timezone (`time.timeZone`), Wi-Fi (`networking.networkmanager.ensureProfiles`
   with PSK from `wifi.env`), root password (`users.users.root.hashedPassword`)
-  and packages are set declaratively in `configuration.nix`; edit, run
-  `make build`, and reflash;
+  and packages are set declaratively in `configuration.nix`; edit, then run
+  `make deploy` (or `make build` and reflash);
 - the root password reverts to the configured `users.users.root.initialPassword`
   every boot.
 
