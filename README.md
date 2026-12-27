@@ -16,7 +16,7 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 | `configuration.nix` | base system (DHCP, HDMI terminal, read-only SD, timezone, Wi-Fi profile) |
 | `wifi.env.example` | template for the local `wifi.env` (`WIFI_PSK=...`) |
 | `wifi.env` | local-only, git-ignored secret (`WIFI_PSK=...`) for the declarative `KIWIFI3` Wi-Fi profile; `build.sh` stages it with `git add -f` only during a build and unstages it afterwards (the PSK is embedded in the image's Nix store) |
-| `meshtastic.nix` | T-Echo Plus USB-to-TCP bridge (`meshtastic-serial2tcp`) + `meshtastic` CLI (imported by `configuration.nix`) |
+| `meshtastic.nix` | T-Echo Plus USB-to-TCP bridge (`meshtastic-serial2tcp`) with mDNS discovery + `meshtastic` CLI (imported by `configuration.nix`) |
 | `meshtastic.sh` | local Mac wrapper: runs the `meshtastic` CLI from a uv-managed venv |
 | `pyproject.toml`, `uv.lock` | uv project defining the `meshtastic[cli]` packages (`.venv/` is git-ignored) |
 | `build.sh` | builds the image in an aarch64 Linux podman container |
@@ -288,9 +288,14 @@ What the module sets up:
   over USB or TCP instead.
 - `meshtastic-serial2tcp` systemd service owned by the `meshtastic` user:
   reads `/dev/meshtastic-techo` at 115200 baud, listens on `0.0.0.0:4403`,
-  mDNS disabled, restarts on failure and waits for the USB device. It is
-  ordered after `meshtastic-disable-bluetooth` and wants it.
-- Firewall opens TCP 4403; `meshtastic` CLI installed for local checks.
+  restarts on failure and waits for the USB device. It is ordered after
+  `meshtastic-disable-bluetooth` and wants it. mDNS is enabled: the bridge
+  advertises `_meshtastic._tcp.local.` as `meshtastic-pi` on port 4403 with
+  TXT records (`bridge=serial`, `serial_device`, `baud_rate`, `port`), and
+  answers A/AAAA queries for `meshtastic-pi.local`. `CAP_NET_BIND_SERVICE` is
+  the only added capability (for UDP 5353).
+- Firewall opens TCP 4403 and UDP 5353 (mDNS); `meshtastic` CLI installed for
+  local checks.
 
 LAN clients can then use the node. On the Mac, `meshtastic.sh` boots a uv-managed
 venv automatically (installing/loading `meshtastic[cli]` from the tracked
@@ -298,8 +303,15 @@ venv automatically (installing/loading `meshtastic[cli]` from the tracked
 
 ```sh
 ./meshtastic.sh --host meshtastic-pi.fritz.box --info
-./meshtastic.sh --host 192.168.0.13 --info     # if mDNS/DHCP name is unavailable
+./meshtastic.sh --host 192.168.0.13 --info     # fallback if DHCP name is unavailable
 ```
+
+The Meshtastic mobile apps can find the service through their Network/TCP
+browser on the same Layer-2 LAN (`_meshtastic._tcp`, instance `meshtastic-pi`).
+mDNS is not routed across VLANs or guest networks and needs client multicast
+support. For the Python CLI, prefer `meshtastic-pi.fritz.box` or the IPv4
+address: macOS also resolves `meshtastic-pi.local` to IPv6 addresses, which can
+time out if the router filters inbound IPv6.
 
 `uv` is installed by `make prerequisites`. The venv lives in the git-ignored
 `.venv/`; update the CLI packages and `uv.lock` with `make update-cli` (or

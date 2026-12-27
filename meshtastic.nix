@@ -123,12 +123,16 @@ in
     after = [ "network.target" "meshtastic-disable-bluetooth.service" ];
 
     serviceConfig = {
-      ExecStart = "${lib.getExe meshtasticSerial2Tcp} --device ${techoDevice} --baud 115200 --tcp-port 4403 --mdns=false";
+      ExecStart = "${lib.getExe meshtasticSerial2Tcp} --device ${techoDevice} --baud 115200 --tcp-port 4403 --mdns=true --service-name meshtastic-pi";
       Restart = "always";
       RestartSec = 3;
       User = "meshtastic";
       Group = "meshtastic";
       SupplementaryGroups = [ "dialout" ];
+      # zeroconf binds UDP 5353 (< 1024); grant only that capability while
+      # keeping the bridge unprivileged and NoNewPrivileges enabled.
+      AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+      CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
       NoNewPrivileges = true;
       ProtectSystem = "strict";
       ProtectHome = true;
@@ -139,6 +143,8 @@ in
     };
   };
 
+  # mDNS/zeroconf answers on UDP 5353; TCP 4403 remains the Meshtastic API.
+  networking.firewall.allowedUDPPorts = [ 5353 ];
   networking.firewall.allowedTCPPorts = [ 4403 ];
 
   # CLI for local checks on the Pi; LAN clients use `meshtastic --host <pi-ip>`.
