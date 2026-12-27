@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   # ssh.env is local-only and git-ignored. Install every SSH_AUTHORIZED_KEY
@@ -35,6 +35,14 @@ in
   system.stateVersion = "26.11";
 
   time.timeZone = "Europe/Berlin";
+
+  # systemd-timesyncd (SNTP) is enabled by default. The Pi 3B+ has no RTC, so
+  # boot starts with a stale clock; once networking is up timesyncd steps the
+  # clock once, then keeps polling and slewing it. NetworkManager does not pass
+  # DHCP option 42 (ntp_servers=192.168.178.1) to timesyncd, so prefer the
+  # FRITZ!Box gateway's NTP server explicitly and keep the NixOS pool as
+  # fallback if the router is unavailable.
+  services.timesyncd.servers = [ "fritz.box" ] ++ config.networking.timeServers;
 
   networking.hostName = "meshtastic-pi";
 

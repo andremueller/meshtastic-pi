@@ -324,12 +324,35 @@ Because the SD card is read-only at runtime:
 - `nixos-rebuild` is not available on the Pi (`nix.enable = false`,
   `system.switch.enable = false`); use `make deploy` from the Mac to update the
   persistent closure and boot files over SSH;
-- timezone (`time.timeZone`), Wi-Fi (`networking.networkmanager.ensureProfiles`
-  with PSK from `wifi.env`), root password (`users.users.root.hashedPassword`)
-  and packages are set declaratively in `configuration.nix`; edit, then run
-  `make deploy` (or `make build` and reflash);
+- timezone (`time.timeZone`), NTP servers (`services.timesyncd.servers`), Wi-Fi
+  (`networking.networkmanager.ensureProfiles` with PSK from `wifi.env`), root
+  password (`users.users.root.hashedPassword`) and packages are set
+  declaratively in `configuration.nix`; edit, then run `make deploy` (or
+  `make build` and reflash);
 - the root password reverts to the configured `users.users.root.initialPassword`
   every boot.
+
+### Time synchronization
+
+The Pi 3B+ has no battery-backed RTC. NixOS enables `systemd-timesyncd` (SNTP)
+by default: it waits for network connectivity after boot, **steps** the clock
+once at the first server response, then stays running and **polls/slews** the
+clock continuously (32 s to 34 min between polls). So there is a one-time boot
+correction followed by ongoing NTP tracking, not a single boot-only sync.
+
+`configuration.nix` sets `services.timesyncd.servers` to `fritz.box` followed
+by the NixOS NTP pool. The FRITZ!Box gateway (`192.168.178.1` / `fritz.box`,
+UDP 123) is therefore the primary source, with the pool as fallback if the
+router does not answer. NetworkManager receives DHCP option 42
+(`ntp_servers=192.168.178.1`) but does not forward it to
+`systemd-timesyncd`, so the gateway is configured explicitly.
+
+Check synchronization on the Pi:
+
+```sh
+timedatectl
+timedatectl timesync-status
+```
 
 ## Meshtastic: LilyGo T-Echo Plus over USB
 
