@@ -3,3 +3,4 @@ result
 result-*
 .venv/
 wifi.env
+ssh.env

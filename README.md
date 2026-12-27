@@ -16,6 +16,8 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 | `configuration.nix` | base system (DHCP, HDMI terminal, read-only SD, timezone, Wi-Fi profile) |
 | `wifi.env.example` | template for the local `wifi.env` (`WIFI_PSK=...`) |
 | `wifi.env` | local-only, git-ignored secret (`WIFI_PSK=...`) for the declarative `KIWIFI3` Wi-Fi profile; `build.sh` stages it with `git add -f` only during a build and unstages it afterwards (the PSK is embedded in the image's Nix store) |
+| `ssh.env.example` | template for the local `ssh.env` (`SSH_AUTHORIZED_KEY=...`) |
+| `ssh.env` | local-only, git-ignored root SSH public key(s); `build.sh` stages it during a build and unstages it afterwards (installed as root's `authorized_keys` in the image) |
 | `meshtastic.nix` | T-Echo Plus USB-to-TCP bridge (`meshtastic-serial2tcp`) with mDNS discovery + `meshtastic` CLI (imported by `configuration.nix`) |
 | `meshtastic.sh` | local Mac wrapper: runs the `meshtastic` CLI from a uv-managed venv |
 | `pyproject.toml`, `uv.lock` | uv project defining the `meshtastic[cli]` packages (`.venv/` is git-ignored) |
@@ -29,12 +31,16 @@ Aarch64 NixOS SD-card image for a Raspberry Pi 3B+ with:
 
 - local `wifi.env` containing `WIFI_PSK=<wifi password>` (not in git; create from
   the template: `cp wifi.env.example wifi.env && chmod 600 wifi.env`, then edit)
+- local `ssh.env` containing at least one root SSH public key (not in git; create
+  from the template: `cp ssh.env.example ssh.env && chmod 600 ssh.env`, then
+  set `SSH_AUTHORIZED_KEY=ssh-ed25519 AAAA... user@host`; additional keys use
+  `SSH_AUTHORIZED_KEY_2=...`, etc.)
 - Homebrew packages `podman`, `zstd`, `e2fsprogs`, `uv`: run `make prerequisites`
   (alias `make prepare`) to install missing ones; `build.sh` starts the podman
   machine if needed (~10 GB free in the VM's disk for the Nix store)
 - `git` (Nix flakes only see files tracked by git; `build.sh` stages the
-  config files automatically and stages/unstages the ignored `wifi.env` only
-  during the build)
+  config files automatically and stages/unstages the ignored `wifi.env` and
+  `ssh.env` only during the build)
 - microSD card of at least 8 GB (image is 3.92 GiB raw, 1.6 GiB compressed)
 
 ## Build / update
@@ -232,11 +238,15 @@ ignored; `wifi.env.example` is the tracked template).
 
 ### SSH
 
-OpenSSH is enabled on port 22 with `PermitRootLogin = "yes"` and password
-authentication, using the same `root` / `nixos` credentials as the HDMI
-console (TCP 22 is opened in the firewall automatically):
+OpenSSH is enabled on port 22 with `PermitRootLogin = "yes"`; password
+authentication (`root` / `nixos`, same as the HDMI console) remains as an
+emergency fallback. Root's `authorized_keys` from local `ssh.env` are installed
+in the image at build time, so key login works once the rebuilt image is
+flashed (TCP 22 is opened automatically):
 
 ```sh
+ssh -i ~/.ssh/id_ed25519 root@<pi-ip>
+# or, if that is your default key:
 ssh root@<pi-ip>
 ```
 
@@ -248,8 +258,10 @@ warning with:
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@<pi-ip>
 ```
 
-Change the root password declaratively (see below) for anything beyond a
-trusted LAN.
+Once key login has been verified, switch to key-only SSH by setting
+`PasswordAuthentication = false` and `PermitRootLogin = "prohibit-password"` in
+`services.openssh.settings` and rebuilding. Otherwise change the root password
+declaratively (see below) for anything beyond a trusted LAN.
 
 Because the SD card is read-only:
 

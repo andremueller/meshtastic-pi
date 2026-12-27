@@ -1,5 +1,32 @@
 { lib, pkgs, ... }:
 
+let
+  # ssh.env is local-only and git-ignored. Install every SSH_AUTHORIZED_KEY
+  # (or SSH_AUTHORIZED_KEY_<suffix>) entry as a root authorized key.
+  sshEnvEntries = map (
+    line:
+    let
+      m = builtins.match "[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)" line;
+    in
+    if m == null then
+      null
+    else
+      {
+        name = builtins.elemAt m 0;
+        value = lib.strings.removeSuffix "\r" (builtins.elemAt m 1);
+      }
+  ) (lib.strings.splitString "\n" (builtins.readFile ./ssh.env));
+
+  authorizedKeys = lib.filter (key: key != "") (
+    map (entry: lib.strings.trim entry.value) (
+      lib.filter (
+        entry:
+        entry != null
+        && builtins.match "SSH_AUTHORIZED_KEY(_[A-Za-z0-9_]+)?" entry.name != null
+      ) sshEnvEntries
+    )
+  );
+in
 {
   imports = [
     ./meshtastic.nix
@@ -70,7 +97,10 @@
   # RAM this is reset every boot; to make it declarative set
   # `users.mutableUsers = false` and
   # `users.users.root.hashedPassword = "$6$..."` instead.
-  users.users.root.initialPassword = "nixos";
+  users.users.root = {
+    initialPassword = "nixos";
+    openssh.authorizedKeys.keys = authorizedKeys;
+  };
 
   # SSH access for debugging/management. PermitRootLogin=yes is needed because
   # the only account with a password is root; PasswordAuthentication defaults
