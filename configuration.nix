@@ -84,6 +84,8 @@ in
           # primary interface instead of the built-in BCM43455 (wlan0). The
           # mainline rtw88_8822bu driver supports it; no extra module needed.
           "mac-address" = "58:D8:12:5F:0E:5D";
+          # 2.4 GHz only: better wall penetration for the move to the attic.
+          band = "bg";
         };
         wifi-security = {
           key-mgmt = "wpa-psk";

@@ -3,7 +3,4 @@ upstream/
 result
 result-*
 .venv/
-wifi.env
-ssh.env
-kuma.env
-beszel.env
+*.env
