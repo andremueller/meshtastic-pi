@@ -5,12 +5,12 @@
 # it read-only before rebooting into the new system.
 #
 # Usage: ./deploy.sh
-# Environment: HOST (default root@192.168.0.13), or use a ~/.ssh/config alias.
+# Environment: HOST (default root@192.168.0.14), or use a ~/.ssh/config alias.
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./nix-setup.sh
 
-HOST="${HOST:-root@192.168.0.13}"
+HOST="${HOST:-root@192.168.0.14}"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/meshtastic-deploy.XXXXXX")
 CONTROL_PATH="/tmp/meshtastic-deploy-ssh.$$"
 POST_CONTROL_PATH="/tmp/meshtastic-deploy-post-ssh.$$"

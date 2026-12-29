@@ -86,7 +86,7 @@ The nixos-hardware profile still supplies the firmware partition, declarative
 Once the Pi is running an image built from this repo, update it over SSH:
 
 ```sh
-make deploy                         # default root@192.168.0.13
+make deploy                         # default root@192.168.0.14
 make deploy DEPLOY_HOST=mesh        # use a ~/.ssh/config Host alias
 ```
 
@@ -413,7 +413,7 @@ venv automatically (installing/loading `meshtastic[cli]` from the tracked
 
 ```sh
 ./meshtastic.sh --host meshtastic-pi.fritz.box --info
-./meshtastic.sh --host 192.168.0.13 --info     # fallback if DHCP name is unavailable
+./meshtastic.sh --host 192.168.0.14 --info     # fallback if DHCP name is unavailable
 ```
 
 The Meshtastic mobile apps can find the service through their Network/TCP

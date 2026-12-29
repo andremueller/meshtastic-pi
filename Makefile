@@ -1,6 +1,6 @@
 IMAGE := images/nixos-meshtastic-pi3.img.zst
 BREW_PACKAGES := podman zstd e2fsprogs uv
-DEPLOY_HOST ?= root@192.168.0.13
+DEPLOY_HOST ?= root@192.168.0.14
 
 .PHONY: build image deploy update update-image update-cli prerequisites prepare inspect flash clean help
 
