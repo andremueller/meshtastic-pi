@@ -57,7 +57,9 @@ let
   techoDevice = "/dev/meshtastic-techo";
 
   # The Meshtastic CLI needs exclusive access to the T-Echo serial port,
-  # which the bridge owns once started. Disable BLE first; wait for USB
+  # which the bridge owns once started. Disable BLE first only if the node
+  # still reports bluetooth.enabled=true (the setting persists on the T-Echo,
+  # so routine boots skip the write and the 5s disconnect wait). Wait for USB
   # enumeration (including a possible re-enumeration after an earlier config
   # write) and retry transient CLI/serial failures.
   disableBluetooth = pkgs.writeShellScript "meshtastic-disable-bluetooth" ''
@@ -74,6 +76,29 @@ let
       ${pkgs.coreutils}/bin/sleep 1
     done
 
+    query=1
+    while true; do
+      output=$(${pkgs.coreutils}/bin/timeout 45 ${lib.getExe' pkgs.meshtastic "meshtastic"} \
+        --port "$device" --get bluetooth.enabled 2>&1 || true)
+      case "$output" in
+        *"bluetooth.enabled: False"*|*"bluetooth.enabled: false"*)
+          echo "Bluetooth already disabled on $device"
+          exit 0
+          ;;
+        *"bluetooth.enabled: True"*|*"bluetooth.enabled: true"*)
+          break
+          ;;
+      esac
+      if [ "$query" -ge 3 ]; then
+        echo "error: could not determine bluetooth.enabled on $device" >&2
+        exit 1
+      fi
+      echo "could not read bluetooth.enabled (attempt $query), retrying in 5s" >&2
+      query=$((query + 1))
+      ${pkgs.coreutils}/bin/sleep 5
+    done
+
+    echo "Bluetooth enabled on $device; disabling"
     attempt=1
     while true; do
       if ${pkgs.coreutils}/bin/timeout 45 ${lib.getExe' pkgs.meshtastic "meshtastic"} \
