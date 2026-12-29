@@ -61,6 +61,13 @@ in
   # the read-only SD card); the PSK comes from wifi.env via $WIFI_PSK.
   networking.networkmanager = {
     enable = true;
+    # NixOS defaults to randomizing the Wi-Fi MAC while scanning
+    # (wifi.scan-rand-mac-address=true) and uses "preserve", which can leave
+    # temporary random MACs visible to the LAN. Pin hardware MACs instead so
+    # the router/DHCP sees stable addresses.
+    ethernet.macAddress = "permanent";
+    wifi.macAddress = "permanent";
+    wifi.scanRandMacAddress = false;
     wifi.powersave = false;
     ensureProfiles = {
       environmentFiles = [ ./wifi.env ];
@@ -73,6 +80,10 @@ in
         wifi = {
           mode = "infrastructure";
           ssid = "KIWIFI3";
+          # Use the USB Wi-Fi stick (TP-Link Archer T3U Plus, RTL8812BU) as the
+          # primary interface instead of the built-in BCM43455 (wlan0). The
+          # mainline rtw88_8822bu driver supports it; no extra module needed.
+          "mac-address" = "58:D8:12:5F:0E:5D";
         };
         wifi-security = {
           key-mgmt = "wpa-psk";
@@ -95,6 +106,9 @@ in
   # of the nixos-hardware downstream RPi kernel, which has to be compiled
   # locally.
   boot.kernelPackages = lib.mkForce pkgs.linuxPackages;
+
+  # The TP-Link Archer T3U Plus (AC1300, RTL8812BU) USB Wi-Fi stick is driven
+  # by the mainline rtw88_8822bu module/firmware already in this kernel.
 
   # The mainline dwc2 driver only matches compatible "brcm,bcm2835-usb", while
   # the Raspberry Pi 3 firmware DTB labels the USB controller

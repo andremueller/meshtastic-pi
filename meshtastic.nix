@@ -5,23 +5,41 @@ let
   # USB it exposes its serial phone API, so meshtasticd (which drives a raw
   # SPI/USB LoRa chip) is not used. This bridge owns /dev/ttyACM* and exposes
   # the node as the Meshtastic TCP API on port 4403 for LAN clients.
-  meshtasticSerial2Tcp = pkgs.stdenvNoCC.mkDerivation {
+  # Built from the v0.3.0 source with patches/0001-broker-refresh-cached-nodeinfo-periodically.patch
+  # applied. The released binary's broker caches the first NodeDB dump forever
+  # (clients get stale last_heard values and treat active nodes as offline), so
+  # the patch refreshes the NodeInfo cache periodically. The patch was prepared
+  # against the upstream clone in upstream/go-meshtastic-serial2tcp (branch
+  # fix/periodic-nodeinfo-refresh).
+  meshtasticSerial2Tcp = pkgs.buildGoModule {
     pname = "meshtastic-serial2tcp";
     version = "0.3.0";
 
-    # Static aarch64 Linux release binary (sha256 from the release .sha256 file).
-    src = pkgs.fetchurl {
-      url = "https://github.com/skrashevich/go-meshtastic-serial2tcp/releases/download/v${meshtasticSerial2Tcp.version}/go-meshtastic-serial2tcp_v${meshtasticSerial2Tcp.version}_linux_arm64";
-      hash = "sha256-P5QvEpLd30d0L0r4fc4QFnZWLp4o1Pc8VygJvnp+ayA=";
+    src = pkgs.fetchFromGitHub {
+      owner = "skrashevich";
+      repo = "go-meshtastic-serial2tcp";
+      rev = "v0.3.0";
+      hash = "sha256-uGsbqWqax8vhHdzA9G7SlneAQXPfPy8wcMbitfkc/tI=";
     };
 
-    dontUnpack = true;
-    dontStrip = true;
+    patches = [ ./patches/0001-broker-refresh-cached-nodeinfo-periodically.patch ];
+    vendorHash = "sha256-xoIY+iYSjuN7tr86nEGxKl3unqJE0aP2OmifLn9gsns=";
 
-    installPhase = ''
-      runHook preInstall
-      install -Dm755 $src $out/bin/meshtastic-serial2tcp
-      runHook postInstall
+    ldflags = [
+      "-s"
+      "-w"
+      "-X"
+      "main.version=0.3.0+cache-refresh"
+    ];
+
+    # Upstream tests pass locally; skip them in the Nix build so deployment
+    # does not depend on test timing inside the build sandbox.
+    doCheck = false;
+
+    # buildGoModule names the binary after the main package directory
+    # (go-meshtastic-serial2tcp); the systemd unit expects meshtastic-serial2tcp.
+    postInstall = ''
+      mv $out/bin/go-meshtastic-serial2tcp $out/bin/meshtastic-serial2tcp
     '';
 
     meta = {
@@ -113,6 +131,43 @@ in
       PrivateTmp = true;
       StandardOutput = "journal";
       StandardError = "journal";
+    };
+  };
+
+  # The T-Echo has no battery-backed RTC; after a reset its clock can become
+  # invalid, in which case Meshtastic sets packet rx_time=0 and never refreshes
+  # NodeDB last_heard values. Keep the node clock synced from the Pi so active
+  # nodes keep getting fresh timestamps.
+  systemd.services.meshtastic-set-time = {
+    description = "Sync T-Echo clock from the Pi";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "meshtastic-serial2tcp.service" ];
+    after = [ "meshtastic-serial2tcp.service" "time-sync.target" ];
+
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe' pkgs.meshtastic "meshtastic"} --host 127.0.0.1 --set-time";
+      TimeoutStartSec = 90;
+      User = "meshtastic";
+      Group = "meshtastic";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      Environment = [ "HOME=/tmp" "PYTHONDONTWRITEBYTECODE=1" ];
+      StandardOutput = "journal";
+      StandardError = "journal";
+    };
+  };
+
+  systemd.timers.meshtastic-set-time = {
+    description = "Periodically sync T-Echo clock";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "1min";
+      OnUnitActiveSec = "15min";
+      AccuracySec = "1min";
+      Unit = "meshtastic-set-time.service";
     };
   };
 

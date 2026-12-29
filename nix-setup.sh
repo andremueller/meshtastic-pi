@@ -57,7 +57,7 @@ stage_local_files() {
   # Nix flakes only see files tracked by git. Stage the config files, then
   # stage the ignored env files only for the duration of the build/deploy.
   git add -- flake.nix flake.lock configuration.nix meshtastic.nix monitoring.nix \
-    kuma.env.example beszel.env.example 2>/dev/null || true
+    patches kuma.env.example beszel.env.example 2>/dev/null || true
   git add -f -- wifi.env ssh.env
   if [[ ${#optional_env_files[@]} -gt 0 ]]; then
     git add -f -- "${optional_env_files[@]}"

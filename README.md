@@ -370,9 +370,20 @@ The T-Echo Plus is a complete Meshtastic node (nRF52840 + SX1262); it runs the
 firmware itself and exposes the Meshtastic serial phone API over USB. It has
 no Wi-Fi, so `meshtastic.nix` installs
 [`go-meshtastic-serial2tcp`](https://github.com/skrashevich/go-meshtastic-serial2tcp)
-(v0.3.0, static aarch64 binary pinned by sha256) to share that serial port over
-TCP on the LAN. `meshtasticd` is **not** used — it drives a raw SPI/USB LoRa
-chip (e.g. MeshStick), not a finished node.
+(v0.3.0, built from source by Nix with the local
+`patches/0001-broker-refresh-cached-nodeinfo-periodically.patch`) to share that
+serial port over TCP on the LAN. `meshtasticd` is **not** used — it drives a
+raw SPI/USB LoRa chip (e.g. MeshStick), not a finished node.
+
+The upstream v0.3.0 broker caches the first NodeDB dump and serves it to every
+later client, but the firmware only sends `FromRadio_NodeInfo` frames during a
+`WantConfigId` dump. Live mesh traffic arrives as `FromRadio_Packet`, so the
+cached `last_heard` values froze and apps treated active nodes as offline. The
+patch requests a node-info-only dump (`SPECIAL_NONCE_ONLY_NODES`) every 5
+minutes and swaps the refreshed entries into the cache atomically. The patch
+was created on branch `fix/periodic-nodeinfo-refresh` of the local upstream
+clone in `upstream/go-meshtastic-serial2tcp` (git-ignored) and is exported as a
+`git format-patch` file under `patches/`.
 
 What the module sets up:
 

@@ -1,0 +1,503 @@
+From 7564ab38327482177bc55e0cbdc7711d1f2fbd0c Mon Sep 17 00:00:00 2001
+From: meshtastic-pi local <local@meshtastic-pi.invalid>
+Date: Tue, 29 Dec 2026 08:11:12 +0100
+Subject: [PATCH] Refresh cached NodeInfo periodically
+
+The broker serves cached config (including the NodeDB NodeInfo entries) to
+every client handshake and only hits the wire on a cache miss or after
+FromRadio.rebooted. The firmware only sends FromRadio_NodeInfo frames during
+a WantConfigId dump; live mesh traffic arrives as FromRadio_Packet and never
+updates the cached NodeInfo entries. After the first dump the cache therefore
+stayed frozen forever, so apps connecting later saw stale last_heard values
+and treated active nodes as inactive.
+
+Every 5 minutes, when the cache is ready and no client config dump is in
+flight, request a node-info-only dump using Meshtastic's
+SPECIAL_NONCE_ONLY_NODES nonce (69421). Stage incoming NodeInfo frames and
+swap them into the cache atomically on ConfigCompleteId so nodes removed from
+the radio's NodeDB do not linger. Cancel any in-flight staging on
+FromRadio.rebooted. The refresh uses the broker-owned WantConfigId, never
+collides with client-request IDs, and does not disturb client handshakes.
+---
+ internal/broker/broker.go       | 147 +++++++++++++++++--
+ internal/broker/refresh_test.go | 245 ++++++++++++++++++++++++++++++++
+ 2 files changed, 381 insertions(+), 11 deletions(-)
+ create mode 100644 internal/broker/refresh_test.go
+
+diff --git a/internal/broker/broker.go b/internal/broker/broker.go
+index e21b1bf..3287e60 100644
+--- a/internal/broker/broker.go
++++ b/internal/broker/broker.go
+@@ -278,16 +278,40 @@ func (c *configCache) reset() {
+ 	c.deviceUI = nil
+ }
+ 
++// replaceNodeInfo swaps the cached NodeDB entries atomically. Used after a
++// periodic node-info-only refresh so nodes removed from the radio's NodeDB do
++// not linger in the cache.
++func (c *configCache) replaceNodeInfo(nodes map[uint32][]byte) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.nodeInfo = nodes
++}
++
+ type configRequest struct {
+ 	client     *client
+ 	originalID uint32
+ }
+ 
+ const (
+-	outboundEchoSuppress      = 30 * time.Second
+-	brokerBootstrapConfigID   = 1
++	outboundEchoSuppress    = 30 * time.Second
++	brokerBootstrapConfigID = 1
++	// onlyNodesConfigNonce is Meshtastic's SPECIAL_NONCE_ONLY_NODES
++	// (src/mesh/PhoneAPI.h). The firmware answers it with just the local and
++	// remote NodeInfo records and a matching ConfigCompleteId, without
++	// restarting the rest of the config dump. Unknown/older firmware treats it
++	// like any other non-zero WantConfigId and sends a full dump, which is
++	// harmless for the refresh.
++	onlyNodesConfigNonce uint32 = 69421
+ )
+ 
++// nodeInfoRefreshInterval controls how often the broker asks the radio for a
++// fresh NodeInfo dump so configCache does not keep serving the snapshot from
++// the first handshake forever. The firmware only emits FromRadio_NodeInfo
++// frames during a WantConfigId dump; live mesh traffic arrives as
++// FromRadio_Packet and never updates the cached NodeInfo records. A negative
++// value disables the periodic refresh.
++var nodeInfoRefreshInterval = 5 * time.Minute
++
+ // bootstrapClientAddr labels broker-initiated WantConfigId traffic in logs
+ // and observability when no TCP client owns the handshake.
+ const bootstrapClientAddr = "bootstrap"
+@@ -323,6 +347,13 @@ type Broker struct {
+ 	cannedCache   []string
+ 	cannedCacheAt time.Time
+ 
++	// refreshMu guards the staging area for a broker-initiated NodeInfo-only
++	// dump (onlyNodesConfigNonce). readSerial fills refreshNodes as frames
++	// arrive; ConfigCompleteId swaps it into the cache atomically.
++	refreshMu    sync.Mutex
++	refreshing   bool
++	refreshNodes map[uint32][]byte
++
+ 	done    chan struct{}
+ 	errOnce sync.Once
+ 	err     error
+@@ -365,15 +396,15 @@ func (b *Broker) consumeOutboundOrigin(pkt *meshtasticpb.MeshPacket) *client {
+ 
+ func New(serial io.ReadWriter, readOnlyClients bool, debug bool, observability *webui.Hub) *Broker {
+ 	b := &Broker{
+-		serial:          serial,
+-		clients:         make(map[*client]struct{}),
+-		cache:           newConfigCache(),
+-		readOnlyClients: readOnlyClients,
+-		debug:           debug,
+-		observability:   observability,
+-		pendingConfig:   make(map[uint32]configRequest),
++		serial:           serial,
++		clients:          make(map[*client]struct{}),
++		cache:            newConfigCache(),
++		readOnlyClients:  readOnlyClients,
++		debug:            debug,
++		observability:    observability,
++		pendingConfig:    make(map[uint32]configRequest),
+ 		outboundByPacket: make(map[uint32]outboundEntry),
+-		done:            make(chan struct{}),
++		done:             make(chan struct{}),
+ 	}
+ 	b.initCannedState()
+ 	return b
+@@ -385,6 +416,7 @@ func (b *Broker) Run(ctx context.Context) error {
+ 	if b.observability != nil {
+ 		go b.bootstrapConfig()
+ 	}
++	go b.refreshNodeInfoLoop(ctx)
+ 
+ 	select {
+ 	case <-ctx.Done():
+@@ -693,6 +725,9 @@ func (b *Broker) readSerial(errCh chan<- error) {
+ 		}
+ 
+ 		b.cache.update(msg, payload)
++		if node := msg.GetNodeInfo(); node != nil {
++			b.captureRefreshNode(node.GetNum(), payload)
++		}
+ 		if label := cacheUpdateLabel(msg); label != "" {
+ 			b.logConfig("cache store %s (%s)", label, b.cache.describe())
+ 		}
+@@ -741,6 +776,7 @@ func (b *Broker) routeFromRadio(frame *meshtasticpb.FromRadio, payload []byte) b
+ func (b *Broker) handleRebooted() {
+ 	log.Printf("Radio sent rebooted=true; clearing cache and re-issuing pending config requests")
+ 	b.cache.reset()
++	b.cancelNodeInfoRefresh()
+ 
+ 	b.pendingMu.Lock()
+ 	old := b.pendingConfig
+@@ -769,6 +805,10 @@ func (b *Broker) handleRebooted() {
+ }
+ 
+ func (b *Broker) handleConfigComplete(id uint32, payload []byte) {
++	if id == onlyNodesConfigNonce {
++		b.completeNodeInfoRefresh()
++		return
++	}
+ 	req, ok := b.takeConfigRequest(id)
+ 	if !ok {
+ 		log.Printf("Dropping ConfigCompleteId without pending request: id=%d", id)
+@@ -1130,7 +1170,7 @@ func (b *Broker) reserveConfigRequest(client *client, original uint32) uint32 {
+ 		} else {
+ 			id = binary.BigEndian.Uint32(buf[:])
+ 		}
+-		if id == 0 {
++		if id == 0 || id == onlyNodesConfigNonce {
+ 			continue
+ 		}
+ 		if _, exists := b.pendingConfig[id]; exists {
+@@ -1152,6 +1192,91 @@ func (b *Broker) takeConfigRequest(id uint32) (configRequest, bool) {
+ 	return req, true
+ }
+ 
++// refreshNodeInfoLoop periodically re-reads the radio's NodeInfo records. The
++// cache is replay-first for every client handshake, so without this loop clients
++// connecting hours later would still receive the NodeDB snapshot (including its
++// last_heard timestamps) from the very first dump.
++func (b *Broker) refreshNodeInfoLoop(ctx context.Context) {
++	if nodeInfoRefreshInterval <= 0 {
++		return
++	}
++	ticker := time.NewTicker(nodeInfoRefreshInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-b.done:
++			return
++		case <-ticker.C:
++			b.requestNodeInfoRefresh()
++		}
++	}
++}
++
++func (b *Broker) requestNodeInfoRefresh() {
++	if !b.cache.ready() {
++		// Initial dump not done yet; a refresh would race with the handshake
++		// that populates myInfo/config.
++		return
++	}
++	// Do not interrupt a client handshake that is currently hitting the wire.
++	b.pendingMu.Lock()
++	busy := len(b.pendingConfig) > 0
++	b.pendingMu.Unlock()
++	if busy {
++		return
++	}
++
++	b.refreshMu.Lock()
++	b.refreshing = true
++	b.refreshNodes = make(map[uint32][]byte)
++	b.refreshMu.Unlock()
++
++	b.logConfig("nodeinfo refresh WantConfigId=0x%x", onlyNodesConfigNonce)
++	toRadio := &meshtasticpb.ToRadio{
++		PayloadVariant: &meshtasticpb.ToRadio_WantConfigId{WantConfigId: onlyNodesConfigNonce},
++	}
++	if err := b.forwardToSerial(toRadio); err != nil {
++		b.fail(err)
++	}
++}
++
++func (b *Broker) captureRefreshNode(num uint32, payload []byte) {
++	b.refreshMu.Lock()
++	defer b.refreshMu.Unlock()
++	if !b.refreshing || b.refreshNodes == nil {
++		return
++	}
++	b.refreshNodes[num] = append([]byte(nil), payload...)
++}
++
++func (b *Broker) completeNodeInfoRefresh() {
++	b.refreshMu.Lock()
++	if !b.refreshing {
++		b.refreshMu.Unlock()
++		return
++	}
++	nodes := b.refreshNodes
++	b.refreshing = false
++	b.refreshNodes = nil
++	b.refreshMu.Unlock()
++
++	if len(nodes) == 0 {
++		b.logConfig("nodeinfo refresh finished without node info; keeping cache")
++		return
++	}
++	b.cache.replaceNodeInfo(nodes)
++	b.logConfig("nodeinfo refresh stored %d nodes", len(nodes))
++}
++
++func (b *Broker) cancelNodeInfoRefresh() {
++	b.refreshMu.Lock()
++	b.refreshing = false
++	b.refreshNodes = nil
++	b.refreshMu.Unlock()
++}
++
+ // bootstrapConfig requests a config dump from the radio when the broker owns
+ // the serial session but no TCP client has sent WantConfigId yet. Without this
+ // the firmware stays idle and the web UI never receives channels or node info.
+diff --git a/internal/broker/refresh_test.go b/internal/broker/refresh_test.go
+new file mode 100644
+index 0000000..ae6aeee
+--- /dev/null
++++ b/internal/broker/refresh_test.go
+@@ -0,0 +1,245 @@
++package broker
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/skrashevich/go-meshtastic-serial2tcp/internal/frame"
++	meshtasticpb "github.com/skrashevich/go-meshtastic-serial2tcp/internal/meshtastic"
++	"google.golang.org/protobuf/proto"
++)
++
++// memSerial is a minimal io.ReadWriter for tests that only exercise the write
++// side of the broker (no serial reader goroutine).
++type memSerial struct{ buf bytes.Buffer }
++
++func (m *memSerial) Read([]byte) (int, error)    { return 0, io.EOF }
++func (m *memSerial) Write(p []byte) (int, error) { return m.buf.Write(p) }
++
++func nodeInfoPayload(t *testing.T, num, lastHeard uint32, longName string) []byte {
++	t.Helper()
++	payload, err := proto.Marshal(&meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_NodeInfo{
++			NodeInfo: &meshtasticpb.NodeInfo{
++				Num:       num,
++				LastHeard: lastHeard,
++				User:      &meshtasticpb.User{Id: "!test", LongName: longName},
++			},
++		},
++	})
++	if err != nil {
++		t.Fatalf("marshal NodeInfo: %v", err)
++	}
++	return payload
++}
++
++func TestNodeInfoRefreshRequestSkipsUntilCacheReadyAndIdle(t *testing.T) {
++	serial := &memSerial{}
++	b := New(serial, false, false, nil)
++
++	// No initial config dump yet: a refresh must not race the handshake.
++	b.requestNodeInfoRefresh()
++	if serial.buf.Len() != 0 {
++		t.Fatal("refresh sent while cache was not ready")
++	}
++
++	myInfoMsg := &meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_MyInfo{
++			MyInfo: &meshtasticpb.MyNodeInfo{MyNodeNum: 0x1234},
++		},
++	}
++	myInfoPayload, err := proto.Marshal(myInfoMsg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b.cache.update(myInfoMsg, myInfoPayload)
++
++	// A client handshake is on the wire: do not interrupt it.
++	b.pendingMu.Lock()
++	b.pendingConfig[42] = configRequest{originalID: 0xBEEF}
++	b.pendingMu.Unlock()
++	b.requestNodeInfoRefresh()
++	if serial.buf.Len() != 0 {
++		t.Fatal("refresh sent while a client config request was pending")
++	}
++
++	b.pendingMu.Lock()
++	delete(b.pendingConfig, 42)
++	b.pendingMu.Unlock()
++	b.requestNodeInfoRefresh()
++
++	payload, err := frame.ReadFrame(bufio.NewReader(&serial.buf))
++	if err != nil {
++		t.Fatalf("read refresh frame: %v", err)
++	}
++	msg := &meshtasticpb.ToRadio{}
++	if err := proto.Unmarshal(payload, msg); err != nil {
++		t.Fatalf("unmarshal ToRadio: %v", err)
++	}
++	if want := msg.GetWantConfigId(); want != onlyNodesConfigNonce {
++		t.Fatalf("WantConfigId = %d, want %d", want, onlyNodesConfigNonce)
++	}
++	b.refreshMu.Lock()
++	refreshing := b.refreshing
++	b.refreshMu.Unlock()
++	if !refreshing {
++		t.Fatal("broker did not mark refresh as in progress")
++	}
++}
++
++func TestPeriodicNodeInfoRefreshUpdatesCacheAndClients(t *testing.T) {
++	oldInterval := nodeInfoRefreshInterval
++	nodeInfoRefreshInterval = 50 * time.Millisecond
++	t.Cleanup(func() { nodeInfoRefreshInterval = oldInterval })
++
++	brokerEnd, radioEnd := net.Pipe()
++	b := New(brokerEnd, false, false, nil)
++	ctx, cancel := context.WithCancel(t.Context())
++	runDone := make(chan error, 1)
++	go func() { runDone <- b.Run(ctx) }()
++	t.Cleanup(func() {
++		cancel()
++		_ = radioEnd.Close()
++		_ = brokerEnd.Close()
++		<-runDone
++	})
++
++	// Prime the cache with an initial snapshot containing two nodes, one of
++	// which the radio later drops from its NodeDB.
++	myInfoMsg := &meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_MyInfo{
++			MyInfo: &meshtasticpb.MyNodeInfo{MyNodeNum: 0x1234},
++		},
++	}
++	myInfoPayload, err := proto.Marshal(myInfoMsg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b.cache.update(myInfoMsg, myInfoPayload)
++	oldMsg := &meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_NodeInfo{
++			NodeInfo: &meshtasticpb.NodeInfo{
++				Num:       0xAAAA_0001,
++				LastHeard: 100,
++				User:      &meshtasticpb.User{Id: "!a1", LongName: "Old Name"},
++			},
++		},
++	}
++	b.cache.update(oldMsg, nodeInfoPayload(t, 0xAAAA_0001, 100, "Old Name"))
++	staleMsg := &meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_NodeInfo{
++			NodeInfo: &meshtasticpb.NodeInfo{
++				Num:       0xAAAA_0002,
++				LastHeard: 50,
++				User:      &meshtasticpb.User{Id: "!a2", LongName: "Stale Node"},
++			},
++		},
++	}
++	b.cache.update(staleMsg, nodeInfoPayload(t, 0xAAAA_0002, 50, "Stale Node"))
++
++	radioReader := bufio.NewReader(radioEnd)
++	radioWriter := bufio.NewWriter(radioEnd)
++	sendFromRadio := func(msg *meshtasticpb.FromRadio) {
++		t.Helper()
++		payload, err := proto.Marshal(msg)
++		if err != nil {
++			t.Fatalf("marshal FromRadio: %v", err)
++		}
++		if err := frame.WriteFrame(radioWriter, payload); err != nil {
++			t.Fatalf("write FromRadio: %v", err)
++		}
++		if err := radioWriter.Flush(); err != nil {
++			t.Fatalf("flush FromRadio: %v", err)
++		}
++	}
++
++	// Wait until the periodic loop asks for a node-info-only dump.
++	_ = radioEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++	var want uint32
++	for {
++		payload, err := frame.ReadFrame(radioReader)
++		if err != nil {
++			t.Fatalf("waiting for refresh WantConfigId: %v", err)
++		}
++		msg := &meshtasticpb.ToRadio{}
++		if err := proto.Unmarshal(payload, msg); err != nil {
++			t.Fatalf("unmarshal ToRadio: %v", err)
++		}
++		if v, ok := msg.GetPayloadVariant().(*meshtasticpb.ToRadio_WantConfigId); ok {
++			want = v.WantConfigId
++			break
++		}
++	}
++	_ = radioEnd.SetReadDeadline(time.Time{})
++	if want != onlyNodesConfigNonce {
++		t.Fatalf("refresh WantConfigId = %d, want %d", want, onlyNodesConfigNonce)
++	}
++
++	// Radio answers with its current NodeDB: node 1 refreshed, node 2 gone,
++	// node 3 new.
++	sendFromRadio(&meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_NodeInfo{
++			NodeInfo: &meshtasticpb.NodeInfo{
++				Num:       0xAAAA_0001,
++				LastHeard: 999,
++				User:      &meshtasticpb.User{Id: "!a1", LongName: "Fresh Node"},
++			},
++		},
++	})
++	sendFromRadio(&meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_NodeInfo{
++			NodeInfo: &meshtasticpb.NodeInfo{
++				Num:       0xAAAA_0003,
++				LastHeard: 1000,
++				User:      &meshtasticpb.User{Id: "!a3", LongName: "Added Node"},
++			},
++		},
++	})
++	sendFromRadio(&meshtasticpb.FromRadio{
++		PayloadVariant: &meshtasticpb.FromRadio_ConfigCompleteId{ConfigCompleteId: onlyNodesConfigNonce},
++	})
++
++	// The cache must now contain only the freshly dumped nodes.
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		snap := b.cache.snapshot()
++		if len(snap.nodeInfo) == 2 && b.cache.ready() {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("cache nodeInfo count = %d (ready=%v), want 2", len(snap.nodeInfo), b.cache.ready())
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	// A client connecting after the refresh is served the fresh snapshot from
++	// the cache (no extra WantConfigId on the wire).
++	client := connectE2EClient(t, b, "late-client")
++	defer client.close()
++	client.sendWantConfig(t, 0xC0DE)
++	frames := client.readUntil(t, 2*time.Second, isConfigComplete)
++
++	seen := make(map[uint32]*meshtasticpb.NodeInfo)
++	for _, f := range frames {
++		if ni := f.GetNodeInfo(); ni != nil {
++			seen[ni.GetNum()] = ni
++		}
++	}
++	if len(seen) != 2 {
++		t.Fatalf("client got %d NodeInfo frames, want 2", len(seen))
++	}
++	if ni := seen[0xAAAA_0001]; ni == nil || ni.GetLastHeard() != 999 {
++		t.Fatalf("fresh node missing or stale in cached response: %+v", ni)
++	}
++	if _, ok := seen[0xAAAA_0002]; ok {
++		t.Fatal("stale node still present in cached response after refresh")
++	}
++	if ni := seen[0xAAAA_0003]; ni == nil || ni.GetLastHeard() != 1000 {
++		t.Fatalf("added node missing in cached response: %+v", ni)
++	}
++}
+-- 
+2.98.0
+
